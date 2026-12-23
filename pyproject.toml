@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "java-repo-investigator"
+version = "0.1.0"
+description = "AI-assisted Java repository investigation with test-verified draft pull requests"
+readme = "README.md"
+requires-python = ">=3.10"
+
+[project.scripts]
+java-repo-investigator = "repo_investigator.cli:main"
+
+[tool.setuptools]
+packages = ["repo_investigator"]
+
+[tool.setuptools.package-data]
+repo_investigator = ["JavaIndex.java"]
