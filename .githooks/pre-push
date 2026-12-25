@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+set -euo pipefail
+echo "[pre-push] Running tailored checks for java-repo-investigator..."
+python3 -m py_compile $(find repo_investigator tests -name '*.py') && python3 -m unittest discover -s tests -v
+echo "[pre-push] All checks passed for java-repo-investigator."

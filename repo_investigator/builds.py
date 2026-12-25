@@ -19,8 +19,8 @@ REPORT_SIZE = 4_000_000
 REPORT_TOTAL = 48_000_000
 
 
-def detect_build(repo: Repository, requested: str) -> str:
-    root_files = {str(path) for path in repo.tracked if path.parent == Path(".")}
+def detect_build(repo: Repository, requested: str, build_root: Path = Path(".")) -> str:
+    root_files = {path.name for path in repo.tracked if path.parent == build_root}
     detected = []
     if "pom.xml" in root_files:
         detected.append("maven")
@@ -30,7 +30,7 @@ def detect_build(repo: Repository, requested: str) -> str:
         return requested
     if requested != "auto" or len(detected) != 1:
         raise InvestigationError(
-            "Expected one root Maven or Gradle project. Use --build to choose if both are present."
+            f"Expected a Maven or Gradle build in {build_root}. Use --build to choose if both are present."
         )
     return detected[0]
 
@@ -98,6 +98,7 @@ class BuildRunner:
     image: str | None
     network: bool
     output: Path
+    build_root: Path = Path(".")
 
     def check(self) -> None:
         if self.host:
@@ -122,13 +123,14 @@ class BuildRunner:
             temp_path = Path(temp)
             work = temp_path / "workspace"
             repo.snapshot(work)
-            for report, _ in report_paths(work):
+            for report, _ in report_paths(work, self.build_root):
                 report.unlink()
             for path, contents in changes.items():
                 target = work / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(contents.encode("utf-8"))
-            args = self.command(work)
+            project = work / self.build_root
+            args = self.command(project)
             if self.host:
                 home = temp_path / "home"
                 home.mkdir()
@@ -138,10 +140,10 @@ class BuildRunner:
                     GRADLE_USER_HOME=str(home / ".gradle"),
                     JAVA_TOOL_OPTIONS=f"-Duser.home={home}",
                 )
-                code, timed_out, tail = capture(args, work, self.timeout, env=env)
+                code, timed_out, tail = capture(args, project, self.timeout, env=env)
             else:
                 code, timed_out, tail = self.run_container(args, work)
-            cases, errors = collect_reports(work)
+            cases, errors = collect_reports(work, self.build_root)
         log = f"{label}.log"
         (self.output / log).write_text(tail, encoding="utf-8")
         return BuildResult(code, timed_out, cases, tail, log, errors)
@@ -157,7 +159,7 @@ class BuildRunner:
             "--pids-limit", "256", "--memory", "3g", "--cpus", "2",
             "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,exec,size=1536m,mode=1777",
             "--mount", f"type=bind,source={work},target=/workspace",
-            "--workdir", "/workspace",
+            "--workdir", str(Path("/workspace") / self.build_root),
             "--env", f"HOME={home}",
             "--env", f"GRADLE_USER_HOME={home}/.gradle",
             "--env", f"JAVA_TOOL_OPTIONS=-Duser.home={home}",
@@ -212,8 +214,11 @@ def capture(args, cwd, timeout, *, env=None) -> tuple[int, bool, str]:
     return process.returncode, timed_out, tail.decode("utf-8", errors="replace")
 
 
-def report_paths(root: Path):
-    for folder, dirs, files in os.walk(root, followlinks=False):
+def report_paths(root: Path, build_root: Path = Path(".")):
+    project = root / build_root
+    if any((root / directory).is_symlink() for directory in (build_root, *build_root.parents)):
+        return
+    for folder, dirs, files in os.walk(project, followlinks=False):
         dirs[:] = sorted(name for name in dirs if not name.startswith("."))
         directory = Path(folder)
         parts = directory.relative_to(root).parts
@@ -230,11 +235,11 @@ def report_paths(root: Path):
                     yield report, str(module)
 
 
-def collect_reports(root: Path) -> tuple[list[TestCase], list[str]]:
+def collect_reports(root: Path, build_root: Path = Path(".")) -> tuple[list[TestCase], list[str]]:
     cases = []
     errors = []
     total = 0
-    for report, module in report_paths(root):
+    for report, module in report_paths(root, build_root):
         try:
             with report.open("rb") as stream:
                 raw = stream.read(REPORT_SIZE + 1)

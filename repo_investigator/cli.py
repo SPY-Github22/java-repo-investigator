@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .builds import BuildRunner, detect_build
-from .investigation import Report, find_bugs, run_investigation
+from .investigation import Report, check_baseline, find_bugs, run_investigation
 from .java_index import JavaIndex
 from .model import ResponsesModel
 from .repository import InvestigationError, Repository, Target
@@ -38,6 +38,7 @@ def parser() -> argparse.ArgumentParser:
     mode.add_argument("--publish", action="store_true", help="push a verified change and open a GitHub draft PR")
     cli.add_argument("--model", default=os.environ.get("INVESTIGATOR_MODEL", "gpt-6.3-astra"))
     cli.add_argument("--build", choices=["auto", "maven", "gradle"], default="auto")
+    cli.add_argument("--build-root", type=Path, default=Path("."), help="project directory relative to the repository root")
     cli.add_argument("--runner", choices=["docker", "trusted-host"], default="docker")
     cli.add_argument("--build-image", help="override the trusted Docker build image")
     cli.add_argument("--allow-build-network", action="store_true", help="enable container network access")
@@ -60,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
     report = None
     try:
         target = Target.parse(args.repository)
+        if args.build_root.is_absolute() or ".." in args.build_root.parts:
+            raise InvestigationError("--build-root must be a relative directory inside the repository.")
         if args.publish and (not target.slug or not shutil.which("gh")):
             raise InvestigationError("--publish requires a GitHub repository and the gh CLI.")
         if args.runner == "trusted-host" and target.slug:
@@ -75,33 +78,38 @@ def main(argv: list[str] | None = None) -> int:
             temp = Path(temporary)
             progress(f"Cloning {target.slug or target.url}")
             repo = Repository.clone(target, temp / "repository", args.base)
-            report.save(base=repo.base, commit=repo.commit)
+            report.save(base=repo.base, commit=repo.commit, build_root=str(args.build_root))
             progress("Indexing Java source")
-            index = JavaIndex.build(repo, temp / "java-index", args.max_files)
+            index = JavaIndex.build(repo, temp / "java-index", args.max_files, args.build_root)
             index.write(output / "java-index.json")
             report.save(indexed_files=len(index.files), omitted=index.omitted)
             if args.index_only:
                 report.save(status="indexed")
             else:
                 runner = None
+                baseline = None
                 if not args.analyze_only:
-                    build = detect_build(repo, args.build)
+                    build = detect_build(repo, args.build, args.build_root)
                     runner = BuildRunner(
                         build, args.timeout, args.runner == "trusted-host", args.build_image,
-                        args.allow_build_network, output,
+                        args.allow_build_network, output, args.build_root,
                     )
                     runner.check()
                     report.save(build=build, runner=args.runner)
-                progress(f"Reviewing {len(index.files)} indexed files with {args.model}")
-                findings = find_bugs(repo, index, model, report)
-                if args.analyze_only:
-                    report.save(status="analyzed", findings=findings)
-                else:
-                    progress(f"Running the baseline and checking up to {min(len(findings), args.candidates)} findings")
+                    progress(f"Running {build} baseline in {args.build_root}")
+                    baseline = check_baseline(repo, index, model, runner, report)
+                if args.analyze_only or baseline is not None:
+                    progress(f"Reviewing {len(index.files)} indexed files with {args.model}")
+                    findings = find_bugs(repo, index, model, report)
+                    report.save(findings=findings)
+                if baseline is not None:
+                    progress(f"Checking up to {min(len(findings), args.candidates)} findings")
                     run_investigation(
-                        repo, index, model, runner, report, findings, args.candidates,
+                        repo, index, model, runner, report, baseline, findings, args.candidates,
                         args.revisions, args.publish, f"investigator/{run_id}",
                     )
+                elif args.analyze_only:
+                    report.save(status="analyzed")
         print(f"{report.data['status']} · {output / 'report.json'}")
         if "pull_request" in report.data:
             print(report.data["pull_request"])

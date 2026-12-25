@@ -34,16 +34,19 @@ class JavaIndex:
     omitted: dict[str, int]
 
     @classmethod
-    def build(cls, repo: Repository, classes: Path, max_files: int) -> "JavaIndex":
+    def build(
+        cls, repo: Repository, classes: Path, max_files: int, build_root: Path = Path("."),
+    ) -> "JavaIndex":
+        tracked = [path for path in repo.tracked if path.is_relative_to(build_root)]
         production = [
-            path for path in repo.tracked
+            path for path in tracked
             if path.suffix == ".java" and java_module(path, "main") is not None
         ]
         tests = [
-            path for path in repo.tracked
+            path for path in tracked
             if path.suffix == ".java" and java_module(path, "test") is not None
         ]
-        descriptors = [path for path in repo.tracked if path.name in BUILD_FILES]
+        descriptors = [path for path in tracked if path.name in BUILD_FILES]
         omitted = {"file_limit": 0, "size_limit": 0, "non_utf8": 0}
         sources = {}
         for path in production:
@@ -58,7 +61,7 @@ class JavaIndex:
             except UnicodeError:
                 omitted["non_utf8"] += 1
         if not sources:
-            raise InvestigationError("No supported production Java files under src/main/java.")
+            raise InvestigationError(f"No supported production Java files under src/main/java in {build_root}.")
 
         files = {}
         env = {key: os.environ[key] for key in ("PATH", "LANG", "LC_ALL") if key in os.environ}
@@ -122,7 +125,7 @@ class JavaIndex:
         tests.sort(key=lambda test: (test.stem != path.stem + "Test", str(test)))
         descriptors = sorted(
             self.descriptors,
-            key=lambda entry: (entry.parent != module, entry.parent != Path("."), str(entry)),
+            key=lambda entry: (not module.is_relative_to(entry.parent), -len(entry.parent.parts), str(entry)),
         )
         return {
             "build_descriptors": excerpts(repo, descriptors[:5], 5500),

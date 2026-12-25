@@ -22,10 +22,15 @@ NEW_EXPRESSION = "maximum"
 
 
 class ScriptedModel:
+    def __init__(self, production=PRODUCTION):
+        self.production = production
+        self.requests = []
+
     def ask(self, stage, schema, instruction, data):
+        self.requests.append((stage, data))
         if stage == "findings":
             return {"findings": [{
-                "path": str(PRODUCTION), "line": 7,
+                "path": str(self.production), "line": 7,
                 "title": "Clamp excludes its maximum",
                 "evidence": "The upper bound is decremented before clamping.",
                 "expected": "The documented inclusive maximum can be returned.",
@@ -46,7 +51,7 @@ public class {name} extends TestCase {{
             }
         if stage == "fix":
             return {
-                "edits": [{"path": str(PRODUCTION), "before": OLD_EXPRESSION, "after": NEW_EXPRESSION}],
+                "edits": [{"path": str(self.production), "before": OLD_EXPRESSION, "after": NEW_EXPRESSION}],
                 "rationale": "Clamp against the inclusive upper bound.",
             }
         if stage == "diagnosis":
@@ -149,6 +154,15 @@ class VerificationTests(unittest.TestCase):
 @unittest.skipUnless(os.environ.get("INVESTIGATOR_TEST_JAVA_LIBS"), "set INVESTIGATOR_TEST_JAVA_LIBS")
 class JavaWorkflowTest(unittest.TestCase):
     def test_cli_verifies_real_junit_tests_and_exports_patch(self):
+        self.run_fixture(Path("."))
+
+    def test_nested_build_keeps_repository_relative_test_and_patch_paths(self):
+        self.run_fixture(Path("services/catalog"))
+
+    def test_failed_baseline_diagnoses_matching_sources_before_review(self):
+        self.run_fixture(Path("services/catalog"), baseline_failure=True)
+
+    def run_fixture(self, build_root, *, baseline_failure=False):
         library_dir = Path(os.environ["INVESTIGATOR_TEST_JAVA_LIBS"]).resolve()
         junit = next(library_dir.glob("junit-4*.jar"))
         hamcrest = next(library_dir.glob("hamcrest-core-*.jar"))
@@ -212,31 +226,59 @@ public class CalculatorTest extends TestCase {
 }
 """,
             }
+            test = "src/test/java/example/CalculatorTest.java"
+            if baseline_failure:
+                files[test] = files[test].replace("assertEquals(4,", "assertEquals(5,")
             for name, contents in files.items():
-                path = source / name
+                path = source / build_root / name
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(contents, encoding="utf-8")
+            if build_root != Path("."):
+                sibling = source / "other" / PRODUCTION
+                sibling.parent.mkdir(parents=True)
+                sibling.write_text("class Unrelated {}\n", encoding="utf-8")
+                stale = source / "other/build/test-results/test/TEST-other.xml"
+                stale.parent.mkdir(parents=True)
+                stale.write_text(
+                    '<testsuite><testcase classname="OtherTest" name="old">'
+                    '<failure type="java.lang.AssertionError"/></testcase></testsuite>',
+                    encoding="utf-8",
+                )
             git(["add", "."], source)
             git(["-c", "user.name=Fixture", "-c", "user.email=fixture@example.test",
                  "-c", "commit.gpgsign=false", "commit", "-m", "Fixture"], source)
 
             output = temp_path / "output"
-            with patch("repo_investigator.cli.ResponsesModel", return_value=ScriptedModel()):
+            production = build_root / PRODUCTION
+            model = ScriptedModel(production)
+            with patch("repo_investigator.cli.ResponsesModel", return_value=model):
                 status = main([
                     str(source), "--runner", "trusted-host", "--output", str(output),
-                    "--candidates", "1", "--revisions", "1", "--timeout", "120",
+                    "--build-root", str(build_root), "--candidates", "1", "--revisions", "1",
+                    "--timeout", "120",
                 ])
             report = json.loads((output / "report.json").read_bytes())
+            self.assertEqual(report["build_root"], str(build_root))
+            if baseline_failure:
+                self.assertEqual(status, 2, report)
+                self.assertEqual(report["status"], "baseline_failed")
+                self.assertEqual([stage for stage, _ in model.requests], ["diagnosis"])
+                self.assertEqual(report["baseline_source_paths"], [str(build_root / test), str(production)])
+                self.assertFalse((output / "proposal.patch").exists())
+                return
             self.assertEqual(status, 0, report)
             self.assertEqual(report["status"], "verified", report)
             self.assertEqual([run["exit_code"] for run in report["runs"]], [0, 1, 0])
             self.assertEqual(report["regression_cases"], ["testIncludesUpperBound"])
             self.assertEqual(report["runs"][-1]["counts"], {"passed": 2})
+            self.assertEqual(report["runs"][1]["failures"][0]["module"], str(build_root))
+            self.assertEqual(report["files_changed"], [str(production), str(build_root / REGRESSION)])
             index = json.loads((output / "java-index.json").read_bytes())
             indexed = {entry["path"]: entry for entry in index["files"]}
-            self.assertIn("Calculator#clamp", indexed[str(PRODUCTION)]["methods"])
-            self.assertEqual(indexed[str(PRODUCTION)]["local_dependencies"], [
-                "src/main/java/example/Limits.java",
+            self.assertEqual(len(indexed), 2)
+            self.assertIn("Calculator#clamp", indexed[str(production)]["methods"])
+            self.assertEqual(indexed[str(production)]["local_dependencies"], [
+                str(build_root / "src/main/java/example/Limits.java"),
             ])
             git(["apply", "--check", "--", str(output / "proposal.patch")], source)
             self.assertEqual(git(["status", "--porcelain"], source), b"")

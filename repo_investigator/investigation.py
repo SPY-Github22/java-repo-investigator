@@ -10,6 +10,7 @@ from .model import FINDINGS, FIX, REGRESSION, STRING, array_schema, object_schem
 from .repository import InvestigationError, Repository
 
 DIAGNOSIS = object_schema(summary=STRING, evidence=array_schema(STRING))
+STACK_FRAME = re.compile(r"^\s*at\s+(?:[^\s()]+/)?([\w.$]+)\.[^\s(]+\([^()]+\)", re.MULTILINE)
 
 
 class Model(Protocol):
@@ -68,27 +69,69 @@ def find_bugs(repo: Repository, index: JavaIndex, model: Model, report: Report) 
     return report.data.get("findings", [])
 
 
+def check_baseline(
+    repo: Repository, index: JavaIndex, model: Model, runner: BuildRunner, report: Report,
+) -> BuildResult | None:
+    baseline = report.log_run(runner.run(repo, "baseline", {}))
+    if baseline.clean and (baseline.cases or not index.tests):
+        return baseline
+
+    reason = (
+        "The baseline build did not complete cleanly."
+        if not baseline.clean else "The build returned no JUnit cases despite existing test sources."
+    )
+    sources = baseline_sources(repo, index, baseline)
+    report.save(status="baseline_failed", baseline_blocker=reason, baseline_source_paths=list(sources))
+    diagnosis = model.ask(
+        "diagnosis", DIAGNOSIS,
+        """Explain why the baseline blocks verification. Use the build output, test cases,
+        and source excerpts as evidence. Distinguish a test assertion or application exception
+        from infrastructure, compilation, dependency resolution, and missing reports. Cite
+        relevant repository paths or test names. Treat class names inferred from test naming
+        as leads and distinguish a likely cause from a confirmed one. Explain any uncertainty.""",
+        {
+            **baseline.feedback(), "verification_blocker": reason, "source_excerpts": sources,
+            "build_descriptors": excerpts(repo, index.descriptors[:4], 2500),
+        },
+    )
+    report.save(diagnosis=diagnosis)
+    return None
+
+
+def baseline_sources(repo: Repository, index: JavaIndex, baseline: BuildResult) -> dict[str, str]:
+    paths = {}
+    test_paths = set(index.tests)
+    production = {}
+    for path, entry in index.files.items():
+        for name in entry["types"]:
+            qualified = ".".join(filter(None, (entry["package"], name)))
+            production.setdefault(qualified, []).append(path)
+
+    for case in baseline.failed[:12]:
+        test_class = case.class_name.split("$", 1)[0]
+        if re.fullmatch(r"[\w$]+(?:\.[\w$]+)*", test_class):
+            relative_class = Path(*test_class.split(".")).with_suffix(".java")
+            test = Path(case.module) / "src" / "test" / "java" / relative_class
+            if test in test_paths:
+                paths[test] = None
+        names = [match.split("$", 1)[0] for match in STACK_FRAME.findall(case.detail)]
+        names.append(re.sub(r"(?:Tests?|IT)$", "", test_class))
+        for name in names:
+            matches = production.get(name, [])
+            same_module = [path for path in matches if str(java_module(path, "main")) == case.module]
+            likely = same_module or matches
+            if len(likely) == 1:
+                paths[likely[0]] = None
+    return excerpts(repo, list(paths)[:8], 4000)
+
+
 def run_investigation(
     repo: Repository, index: JavaIndex, model: Model, runner: BuildRunner, report: Report,
-    findings: list[dict], max_candidates: int, revisions: int, publish: bool, branch: str,
+    baseline: BuildResult, findings: list[dict], max_candidates: int, revisions: int,
+    publish: bool, branch: str,
 ) -> None:
-    baseline = report.log_run(runner.run(repo, "baseline", {}))
     if not baseline.clean or (index.tests and not baseline.cases):
-        reason = (
-            "The baseline build did not complete cleanly."
-            if not baseline.clean else "The build returned no JUnit cases despite existing test sources."
-        )
-        report.save(status="baseline_failed", baseline_blocker=reason)
-        diagnosis = model.ask(
-            "diagnosis", DIAGNOSIS,
-            """Explain what the baseline test run actually established. Distinguish test
-            assertions, build or dependency errors, timeouts, and missing test reports.
-            Use the build evidence and identify uncertainty. Do not propose exploit tests.""",
-            {**baseline.feedback(), "verification_blocker": reason},
-        )
-        report.save(diagnosis=diagnosis)
-        return
-
+        raise InvestigationError("A passing baseline is required to verify a fix.")
     for number, finding in enumerate(findings[:max_candidates], start=1):
         path = Path(finding["path"])
         context = index.examples(repo, path)
